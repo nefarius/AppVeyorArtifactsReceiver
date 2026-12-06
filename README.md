@@ -31,7 +31,7 @@ Use one receiver for either CI, or both at once (give each provider its own webh
 
 Published images are on Docker Hub as [`containinger/avar`](https://hub.docker.com/r/containinger/avar). The [Dockerfile](Dockerfile) exposes port **8080** by default for the base ASP.NET layer; in practice you configure the listen URL in your mounted `appsettings.Production.json` (the examples use **7089**). Map the host port to whatever port the app binds to inside the container.
 
-The final image runs as the ASP.NET non-root user `$APP_UID`. In the current `mcr.microsoft.com/dotnet/aspnet:9.0` image that user is `app` with UID and GID **1654**. Every writable bind mount must exist on the host and be owned by that user before the container starts. The settings file stays mounted read-only.
+The final image runs as the ASP.NET non-root user `$APP_UID`. In the current `mcr.microsoft.com/dotnet/aspnet:10.0` image that user is `app` with UID and GID **1654**. Every writable bind mount must exist on the host and be owned by that user before the container starts. The settings file stays mounted read-only.
 
 ```bash
 sudo mkdir -p /path/to/data /path/to/logs
