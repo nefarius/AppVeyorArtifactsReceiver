@@ -1,11 +1,13 @@
 #nullable enable
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
 using AppVeyorArtifactsReceiver.Configuration;
 
 using Microsoft.Extensions.Options;
+using Microsoft.Win32.SafeHandles;
 
 namespace AppVeyorArtifactsReceiver.Receipts;
 
@@ -119,7 +121,7 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
             throw new IOException("The receipt queue path contains a symbolic link.");
         }
 
-        Directory.CreateDirectory(route.DirectoryPath);
+        EnsureDirectory(route.DirectoryPath);
         string temporary = Path.Combine(route.DirectoryPath, $"{id:N}.tmp");
         string checksum = Convert.ToHexStringLower(SHA256.HashData(body));
         string destination = Name(route.DirectoryPath, clock.GetUtcNow(), 0, id, checksum);
@@ -134,6 +136,7 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
             }
 
             File.Move(temporary, destination);
+            FlushDirectory(route.DirectoryPath);
         }
         catch
         {
@@ -141,6 +144,50 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
             throw;
         }
     }
+
+    private static void EnsureDirectory(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            return;
+        }
+
+        string parent = Path.GetDirectoryName(path) ?? throw new IOException("Missing queue volume.");
+        EnsureDirectory(parent);
+        if (OperatingSystem.IsLinux())
+        {
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        else
+        {
+            Directory.CreateDirectory(path);
+        }
+
+        FlushDirectory(parent);
+    }
+
+    // On Linux the file flush covers the body, while the directory flush covers
+    // its new name. File.OpenHandle rejects directories, so open just that handle
+    // via libc and use the BCL for flushing and closing it.
+    private static void FlushDirectory(string directory)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        const int readOnlyCloseOnExec = 0x80000;
+        using SafeFileHandle handle = OpenDirectory(directory, readOnlyCloseOnExec);
+        if (handle.IsInvalid)
+        {
+            throw new IOException("Cannot open receipt directory for flushing.", Marshal.GetLastPInvokeError());
+        }
+
+        RandomAccess.FlushToDisk(handle);
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern SafeFileHandle OpenDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
     private static string Name(string directory, DateTimeOffset due, int attempts, Guid id, string checksum) =>
         Path.Combine(directory, FormattableString.Invariant(
@@ -210,7 +257,18 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
     {
         string path = Name(route.DirectoryPath, next, pending.Attempts + 1, pending.Id, pending.Checksum);
         File.Move(pending.Path, throttle ? Path.ChangeExtension(path, ".wait.json") : path);
+        FlushDirectory(route.DirectoryPath);
     }
 
-    internal static void Park(PendingReceipt pending) => File.Move(pending.Path, pending.Path + ".failed");
+    internal static void Park(PendingReceipt pending)
+    {
+        File.Move(pending.Path, pending.Path + ".failed");
+        FlushDirectory(Path.GetDirectoryName(pending.Path)!);
+    }
+
+    internal static void Acknowledge(PendingReceipt pending)
+    {
+        File.Delete(pending.Path);
+        FlushDirectory(Path.GetDirectoryName(pending.Path)!);
+    }
 }

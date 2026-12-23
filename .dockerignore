@@ -20,7 +20,7 @@
 **/npm-debug.log
 **/obj
 **/secrets.dev.yaml
-appsettings.Production.json
+**/appsettings.Production.json
 data/receipts/
 **/values.dev.yaml
 LICENSE

@@ -71,7 +71,7 @@ internal sealed class ReceiptWorker(ReceiptQueue queue, ReceiptSender sender, Ti
 
         if (response.Status is 200 or 201)
         {
-            File.Delete(item.Path);
+            ReceiptQueue.Acknowledge(item);
             logger.LogInformation("Artifact receipt {ReceiptId} acknowledged with HTTP {Status}", item.Id, response.Status);
             return true;
         }

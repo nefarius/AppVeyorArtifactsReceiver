@@ -23,7 +23,9 @@ The receipt contains job metadata, relative file paths, sizes, SHA-256 values an
 
 ## Delivery and recovery
 
-The webhook waits for local output verification and queue persistence. Network delivery runs in the background. The service flushes the exact JSON to a temporary file and renames it into the queue. A process restart resumes committed files. If metadata is invalid or the queue cannot be written, the service logs an error and leaves mirrored files in place. An unsaved receipt cannot be retried automatically.
+The webhook waits for local output verification and queue persistence. Network delivery runs in the background. The service flushes the exact JSON to a temporary file and renames it into the queue. On Linux it also flushes the containing directory after queue changes. Use storage that supports atomic renames and durable flushes. A process restart resumes committed files.
+
+If metadata is invalid or the queue cannot be written, the service logs an error and leaves mirrored files in place. An unsaved receipt cannot be retried automatically.
 
 | Setting | Default | Behavior |
 | --- | ---: | --- |
