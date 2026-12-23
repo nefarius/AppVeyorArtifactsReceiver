@@ -194,9 +194,15 @@ internal sealed partial class WebhookReceivedEventHandler(
                         // artifacts_receiver_skip_zip_extraction keeps a GitHub zip packed.
                         if (unpack)
                         {
-                            await ExtractGitHubZipToTarget(absolutePath, absoluteTargetPath, hookCfg, files, stagedZip, ct);
+                            bool complete = await ExtractGitHubZipToTarget(
+                                absolutePath, absoluteTargetPath, hookCfg, files, stagedZip, ct);
                             artifactPublished = true;
                             TryDeleteFile(absolutePath);
+                            if (!complete)
+                            {
+                                result.RecordArtifactFailure($"Incomplete ZIP entries in {artifact.FileName}");
+                                continue;
+                            }
                         }
                         else if (hookCfg.StoreMetaData)
                         {
@@ -515,7 +521,7 @@ internal sealed partial class WebhookReceivedEventHandler(
     ///     in-archive relative paths. Nested zips are written as files and not opened again. PE and MSI
     ///     sidecars are written next to extracted files (same as loose AppVeyor files).
     /// </summary>
-    private async Task ExtractGitHubZipToTarget(
+    private async Task<bool> ExtractGitHubZipToTarget(
         string zipAbsolutePath,
         string absoluteTargetPath,
         TargetSettings targetSettings,
@@ -535,6 +541,7 @@ internal sealed partial class WebhookReceivedEventHandler(
             : new ZipArchive(stagedZip, ZipArchiveMode.Read, leaveOpen: true);
         int examined = 0;
         int extracted = 0;
+        bool complete = true;
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
             ct.ThrowIfCancellationRequested();
@@ -590,30 +597,26 @@ internal sealed partial class WebhookReceivedEventHandler(
 
             Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
 
-            using IncrementalHash entryHash = files is null
-                ? null
-                : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            long bytesWritten;
-            await using (Stream entryStream = entry.Open())
-            await using (FileStream dest = new(destPath, FileMode.Create, FileAccess.Write,
-                FileShare.None, bufferSize: 81920, useAsync: true))
+            if (files is null)
             {
-                files?.Forget(destPath);
-                long maxBytes = entry.Length > 0
-                    ? Math.Min(entry.Length, maxZipEntryBytes)
-                    : maxZipEntryBytes;
-                bytesWritten = await CopyLimitedAsync(entryStream, dest, maxBytes, ct, entryHash);
+                await using Stream entryStream = entry.Open();
+                await using FileStream dest = new(destPath, FileMode.Create, FileAccess.Write,
+                    FileShare.None, bufferSize: 81920, useAsync: true);
+                await CopyLimitedAsync(entryStream, dest, entry.Length > 0 ? entry.Length : maxZipEntryBytes, ct);
             }
-
-            if (entryHash is not null)
+            else
             {
-                if (bytesWritten == entry.Length)
+                try
                 {
-                    files.TrackPublished(targetSettings.RootDirectory, destPath, bytesWritten, entryHash.GetHashAndReset());
+                    await PublishEntryAsync(entry, destPath, targetSettings.RootDirectory, files, ct);
                 }
-                else
+                catch (InvalidDataException)
                 {
-                    files.RecordSkipped();
+                    // The artifact failure accounts for the first incomplete entry.
+                    if (!complete) files.RecordSkipped();
+                    complete = false;
+                    logger.LogError("Skipping invalid or incomplete ZIP entry {Entry}", entry.FullName);
+                    continue;
                 }
             }
 
@@ -631,6 +634,34 @@ internal sealed partial class WebhookReceivedEventHandler(
 
         logger.LogInformation("Extracted {Count} entries from {Zip} into {Target}",
             extracted, zipAbsolutePath, absoluteTargetPath);
+        return complete;
+    }
+
+    private static async Task PublishEntryAsync(ZipArchiveEntry entry, string destination, string root,
+        ReceiptFiles files, CancellationToken ct)
+    {
+        string temporary = AllocateStagingPath(destination, root);
+        try
+        {
+            using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (Stream input = entry.Open())
+            await using (FileStream output = new(temporary, FileMode.CreateNew, FileAccess.Write,
+                             FileShare.None, bufferSize: 81920, useAsync: true))
+            {
+                long written = await CopyLimitedAsync(input, output, entry.Length, ct, hash, entry.Crc32);
+                if (written != entry.Length || await input.ReadAsync(new byte[1], ct) != 0)
+                {
+                    throw new InvalidDataException("ZIP entry length mismatch.");
+                }
+            }
+
+            File.Move(temporary, destination, overwrite: true);
+            files.TrackPublished(root, destination, entry.Length, hash.GetHashAndReset());
+        }
+        finally
+        {
+            TryDeleteStagingFile(temporary, destination, root);
+        }
     }
 
     private static bool IsZipFileEntry(ZipArchiveEntry entry) =>
@@ -895,12 +926,14 @@ internal sealed partial class WebhookReceivedEventHandler(
     }
 
     private static async Task<long> CopyLimitedAsync(
-        Stream source, Stream destination, long maxBytes, CancellationToken ct, IncrementalHash hash = null)
+        Stream source, Stream destination, long maxBytes, CancellationToken ct, IncrementalHash hash = null,
+        uint? expectedCrc = null)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
         try
         {
             long remaining = maxBytes;
+            uint crc = 0xFFFFFFFFu;
             while (remaining > 0)
             {
                 int toRead = (int)Math.Min(buffer.Length, remaining);
@@ -912,7 +945,16 @@ internal sealed partial class WebhookReceivedEventHandler(
 
                 await destination.WriteAsync(buffer.AsMemory(0, read), ct);
                 hash?.AppendData(buffer, 0, read);
+                if (expectedCrc.HasValue)
+                {
+                    crc = Crc32Update(crc, buffer.AsSpan(0, read));
+                }
                 remaining -= read;
+            }
+
+            if (expectedCrc.HasValue && (crc ^ 0xFFFFFFFFu) != expectedCrc.Value)
+            {
+                throw new InvalidDataException("ZIP entry CRC mismatch.");
             }
 
             return maxBytes - remaining;

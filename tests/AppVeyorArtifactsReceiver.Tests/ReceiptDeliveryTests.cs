@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
 using System.Net;
@@ -260,6 +261,29 @@ public sealed class ReceiptDeliveryTests
         Assert.Empty(fixture.Http.Posts);
         Assert.Empty(fixture.QueueFiles("*.json"));
         Assert.Equal("{}", await File.ReadAllTextAsync(Assert.Single(fixture.QueueFiles("*.failed"))));
+    }
+
+    [Fact]
+    public async Task ShortEntryNeverPublishesPartialBytesOrReplacesAnExistingDownload()
+    {
+        using Fixture fixture = new(archivePaths: ["short.txt", "later.txt"]);
+        // The central-directory record advertises one byte more than the entry provides.
+        int fileName = fixture.Archive.AsSpan().LastIndexOf("short.txt"u8);
+        int central = fileName - 46;
+        Assert.Equal(0x02014b50u, BinaryPrimitives.ReadUInt32LittleEndian(fixture.Archive.AsSpan(central)));
+        BinaryPrimitives.WriteUInt32LittleEndian(fixture.Archive.AsSpan(central + 24), 9);
+        Directory.CreateDirectory(fixture.PublicPath(BuildPath));
+        string previous = fixture.PublicPath(BuildPath + "/short.txt");
+        await File.WriteAllTextAsync(previous, "previous");
+        await fixture.MirrorAsync();
+        Assert.Equal("previous", await File.ReadAllTextAsync(previous));
+        Assert.Empty(Directory.GetFiles(fixture.PublicPath(".avar-staging")));
+        fixture.Http.ReceiptStatus = HttpStatusCode.Created;
+        await fixture.CreateWorker().DrainAsync(CancellationToken.None);
+        using var document = JsonDocument.Parse(Assert.Single(fixture.Http.Posts).Body);
+        Assert.Equal(2, document.RootElement.GetProperty("failedCount").GetInt32());
+        var saved = Assert.Single(document.RootElement.GetProperty("files").EnumerateArray());
+        Assert.Equal(BuildPath + "/later.txt", saved.GetProperty("path").GetString());
     }
 
     [Fact]
