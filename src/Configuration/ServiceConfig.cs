@@ -15,6 +15,9 @@ namespace AppVeyorArtifactsReceiver.Configuration;
 [SuppressMessage("ReSharper", "CollectionNeverUpdated.Global")]
 public sealed class ServiceConfig
 {
+    /// <summary>Private persistent storage outside every published artifact root.</summary>
+    public string? ReceiptQueueDirectory { get; set; }
+
     /// <summary>
     ///     The configured accepted webhooks.
     /// </summary>

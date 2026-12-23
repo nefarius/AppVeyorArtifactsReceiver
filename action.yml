@@ -152,6 +152,7 @@ runs:
               github_repository_owner: owner,
               github_repository_name: repositoryName,
               github_repository: repositoryFullName,
+              github_repository_id: process.env.GITHUB_REPOSITORY_ID || String(context.payload.repository?.id || ''),
               github_ref: process.env.GITHUB_REF || '',
               github_ref_name: process.env.GITHUB_REF_NAME || '',
               github_head_ref: process.env.GITHUB_HEAD_REF || '',
