@@ -64,4 +64,7 @@ public sealed class TargetSettings
     ///     summaries link the target subdirectory under this base URL. Omit to keep a plain-text path.
     /// </summary>
     public string? PublicArtifactsBaseUrl { get; set; }
+
+    /// <summary>Optional signed upload receipts for this GitHub target.</summary>
+    public ReceiptSettings? Receipts { get; set; }
 }

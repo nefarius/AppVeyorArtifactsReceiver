@@ -15,6 +15,7 @@ Use one receiver for either CI, or both at once (give each provider its own webh
 
 ## Features
 
+- **[Signed upload receipts](docs/receipts.md)** — Optionally report files saved by a GitHub Actions job to an HTTPS inbox. A private disk queue retries delivery across restarts. Existing direct Discord notifications remain independent.
 - **Artifact mirroring** — Keep build outputs on your own infrastructure after the upstream CI expires them (AppVeyor retention, GitHub Actions artifact retention, or both).
 - **Provider-aware completion** — AppVeyor webhooks have a short timeout, so the server returns `OK` immediately and downloads in the background. GitHub requests that send `X-GitHub-Token` wait until downloads finish so the short-lived token stays valid.
 - **Latest symlink** — When configured, a symbolic link is created or updated at the path given by `LatestSymlinkTemplate`, pointing at the directory for the current build (derived from `TargetPathTemplate`). Use this for a stable URL to the newest artifacts. A single request can skip retargeting by setting `artifacts_receiver_skip_latest_symlink=true` (GitHub Action input `skip-latest-symlink`); artifacts and timestamp files are still written.
@@ -226,6 +227,7 @@ Settings live under `ServiceConfig:Webhooks` in `appsettings` (see [src/appsetti
 | `ZipMaxTotalBytes` | Optional. Maximum total uncompressed size in bytes across all entries when validating a retained GitHub ZIP (`skip-zip-extraction`). Use `0` for the built-in default (**2 GiB**). |
 | `DiscordWebhookUrls` | Optional. Array of Discord incoming-webhook URLs for this target. After each job the receiver POSTs one summary embed (project/repository, build, job identity, branch, abbreviated commit, artifact names and counts, target subdirectory, and error details). Every webhook event produces a message; use `job-label` (GitHub Action) or AppVeyor job ids to distinguish parallel jobs from the same run. A job is successful only when processing recorded no error-level failures (empty artifact sets, path escapes, download/copy failures, symlink/timestamp failures, and unhandled exceptions). Warning-only ZIP/PE skips stay non-fatal. Omit or use `[]` to disable. Treat each URL as a secret. |
 | `PublicArtifactsBaseUrl` | Optional. Public HTTP(S) origin that maps to `RootDirectory` (for example `https://artifacts.example.com`). When set, Discord summaries link the target subdirectory under this base. Omit it to keep **only the target path** as plain text. Branch and commit links are generated independently when the job has valid GitHub repository metadata. |
+| `Receipts` | Optional [signed receipt delivery](docs/receipts.md) for this GitHub target. Disabled by default. Configure `ServiceConfig:ReceiptQueueDirectory` on a private persistent volume before enabling it. |
 
 ### Path placeholders
 
@@ -246,6 +248,7 @@ The bundled action always sends a native `github_*` catalog **and** three AppVey
 | `{github_repository_owner}` | `context.repo.owner` | Owner or org login |
 | `{github_repository_name}` | Repository name | Single path segment; prefer this over `{github_repository}` |
 | `{github_repository}` | `GITHUB_REPOSITORY` | `owner/name` — contains `/` |
+| `{github_repository_id}` | `GITHUB_REPOSITORY_ID` | Numeric repository ID when available |
 | `{github_ref}` | `GITHUB_REF` | e.g. `refs/heads/master` — contains `/` |
 | `{github_ref_name}` | `GITHUB_REF_NAME` | Branch or tag name; unmerged PRs are `<pr_number>/merge` and contain `/` |
 | `{github_head_ref}` | `GITHUB_HEAD_REF` | Source branch of a pull request; empty on `push` and other non-PR events |

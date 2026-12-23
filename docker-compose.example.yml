@@ -1,5 +1,3 @@
-version: "2.4"
-
 services:
   receiver:
     build: .
@@ -14,6 +12,9 @@ services:
       - ./data/htdocs:/data:rw
       - ./appsettings.Production.json:/app/appsettings.Production.json:ro
       - ./data/logs:/app/logs:rw
+      # Optional signed receipts. Create ./data/receipts privately and give it
+      # to UID/GID 1654 before enabling this mount and Receipts.Enabled.
+      # - ./data/receipts:/var/lib/avar/receipts:rw
     networks:
       - web
     ports:

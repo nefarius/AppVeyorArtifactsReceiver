@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Linq;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -12,6 +13,7 @@ using AppVeyorArtifactsReceiver.Configuration;
 using AppVeyorArtifactsReceiver.Metadata;
 using AppVeyorArtifactsReceiver.Models;
 using AppVeyorArtifactsReceiver.Notifications;
+using AppVeyorArtifactsReceiver.Receipts;
 
 using JetBrains.Annotations;
 
@@ -35,7 +37,8 @@ internal sealed partial class WebhookReceivedEventHandler(
     IOptionsSnapshot<ServiceConfig> serviceConfig,
     IHttpClientFactory httpClientFactory,
     DiscordWebhookNotifier discordNotifier,
-    IMsiMetadataReader msiMetadataReader)
+    IMsiMetadataReader msiMetadataReader,
+    ReceiptRecorder receiptRecorder = null)
     : IEventHandler<WebhookRequest>
 {
     private const int DefaultMaxZipEntriesToScan = 8192;
@@ -47,10 +50,11 @@ internal sealed partial class WebhookReceivedEventHandler(
         TargetSettings hookCfg = serviceConfig.Value.Webhooks
             .First(kvp => Equals(Guid.Parse(kvp.Key), req.Id)).Value;
 
-        logger.LogDebug("Target settings: {@TargetSettings}", hookCfg);
-        logger.LogDebug("Request: {@WebhookRequest}", req);
+        logger.LogDebug("Processing webhook {WebhookId} for build {BuildId}", req.Id, req.BuildId);
 
         JobProcessingResult result = new();
+        ReceiptRoute route = receiptRecorder?.SelectRoute(hookCfg, req);
+        ReceiptFiles files = route is null ? null : new ReceiptFiles();
 
         try
         {
@@ -82,8 +86,9 @@ internal sealed partial class WebhookReceivedEventHandler(
                 }
 
                 // each job can have multiple artifacts
-                foreach (Artifact artifact in req.Artifacts)
+                for (int artifactIndex = 0; artifactIndex < req.Artifacts.Count; artifactIndex++)
                 {
+                    Artifact artifact = req.Artifacts[artifactIndex];
                     if (!TryResolveUnderRoot(absoluteTargetPath, artifact.FileName, out string absolutePath))
                     {
                         logger.LogError(
@@ -95,6 +100,7 @@ internal sealed partial class WebhookReceivedEventHandler(
                     }
 
                     string stagingPath = null;
+                    bool artifactPublished = false;
                     try
                     {
                         logger.LogInformation("Sub-path for artifact {FileName}: {Path}",
@@ -114,9 +120,20 @@ internal sealed partial class WebhookReceivedEventHandler(
 
                         await using Stream stream = await httpClient.GetStreamAsync(artifact.Url, ct);
 
+                        using IncrementalHash downloadHash = files is null
+                            ? null
+                            : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        long downloadedSize = 0;
                         await using (FileStream file = new(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                         {
-                            await stream.CopyToAsync(file, ct);
+                            if (downloadHash is null)
+                            {
+                                await stream.CopyToAsync(file, ct);
+                            }
+                            else
+                            {
+                                downloadedSize = await CopyLimitedAsync(stream, file, long.MaxValue, ct, downloadHash);
+                            }
                         }
 
                         bool isGitHubArtifact = !string.IsNullOrEmpty(req.GitHubToken);
@@ -145,8 +162,24 @@ internal sealed partial class WebhookReceivedEventHandler(
                                 "Refusing to publish a staging file that overlaps an existing artifact.");
                         }
 
+                        bool unpack = isGitHubArtifact && isZip && !req.ShouldSkipZipExtraction();
+                        // Hold this job's archive across publication in case another job replaces the public name.
+                        await using FileStream stagedZip = unpack && files is not null
+                            ? new FileStream(stagingPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)
+                            : null;
+
                         File.Move(stagingPath, absolutePath, overwrite: true);
                         stagingPath = null;
+                        if (unpack)
+                        {
+                            files?.Forget(absolutePath);
+                        }
+                        else
+                        {
+                            artifactPublished = true;
+                            files?.TrackPublished(hookCfg.RootDirectory, absolutePath, downloadedSize,
+                                downloadHash.GetHashAndReset());
+                        }
 
                         if (isGitHubArtifact && isZip && req.ShouldSkipZipExtraction())
                         {
@@ -159,21 +192,28 @@ internal sealed partial class WebhookReceivedEventHandler(
                         // directory so in-archive paths (e.g. bin/ControlApp.exe) become public
                         // URLs, then drop the container zip. AppVeyor uploads stay as-is.
                         // artifacts_receiver_skip_zip_extraction keeps a GitHub zip packed.
-                        if (isGitHubArtifact && isZip && !req.ShouldSkipZipExtraction())
+                        if (unpack)
                         {
-                            await ExtractGitHubZipToTarget(absolutePath, absoluteTargetPath, hookCfg, ct);
+                            bool complete = await ExtractGitHubZipToTarget(
+                                absolutePath, absoluteTargetPath, hookCfg, files, stagedZip, ct);
+                            artifactPublished = true;
                             TryDeleteFile(absolutePath);
+                            if (!complete)
+                            {
+                                result.RecordArtifactFailure($"Incomplete ZIP entries in {artifact.FileName}");
+                                continue;
+                            }
                         }
                         else if (hookCfg.StoreMetaData)
                         {
                             await using FileStream readStream = File.OpenRead(absolutePath);
                             if (IsZipFile(readStream))
                             {
-                                await ExtractZipArtifactMetadata(absolutePath, artifact.FileName, hookCfg, ct);
+                                await ExtractZipArtifactMetadata(absolutePath, artifact.FileName, hookCfg, files, ct);
                             }
                             else
                             {
-                                await WriteMetadataSidecarAsync(readStream, absolutePath, ct);
+                                await WriteMetadataSidecarAsync(readStream, absolutePath, files, ct);
                             }
                         }
 
@@ -181,6 +221,7 @@ internal sealed partial class WebhookReceivedEventHandler(
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
+                        files?.RecordSkipped(req.Artifacts.Count - artifactIndex - (artifactPublished ? 1 : 0));
                         TryDeleteStagingFile(stagingPath, absolutePath, hookCfg.RootDirectory);
                         throw;
                     }
@@ -244,7 +285,7 @@ internal sealed partial class WebhookReceivedEventHandler(
 
                     try
                     {
-                        await CreateTimestampFile(absoluteTargetPath);
+                        await CreateTimestampFile(absoluteTargetPath, files);
                     }
                     catch (Exception ex)
                     {
@@ -267,6 +308,10 @@ internal sealed partial class WebhookReceivedEventHandler(
         {
             CancellationTokenSource notifyCts = new(DiscordWebhookNotifier.RequestTimeout);
             _ = NotifyDiscordAsync(notifyCts, hookCfg.DiscordWebhookUrls, hookCfg.PublicArtifactsBaseUrl, req, result);
+            if (files is not null)
+            {
+                await receiptRecorder.RecordAsync(route, req, result, files);
+            }
         }
     }
 
@@ -292,13 +337,14 @@ internal sealed partial class WebhookReceivedEventHandler(
         }
     }
 
-    private async Task CreateTimestampFile(string absoluteTargetPath)
+    private async Task CreateTimestampFile(string absoluteTargetPath, ReceiptFiles files)
     {
         DateTime timestamp = DateTime.UtcNow;
         string timestampString = timestamp.ToString("O");
 
         // create/update a file with the last updated timestamp in it for other APIs (or users) to use
         string timestampFileAbsolutePath = Path.Combine(absoluteTargetPath, "LAST_UPDATED_AT.txt");
+        files?.Forget(timestampFileAbsolutePath);
         await using (StreamWriter tsFile = File.CreateText(timestampFileAbsolutePath))
         {
             await tsFile.WriteAsync(timestampString);
@@ -306,7 +352,7 @@ internal sealed partial class WebhookReceivedEventHandler(
 
         try
         {
-            await CreateTimestampSvg(absoluteTargetPath, timestamp);
+            await CreateTimestampSvg(absoluteTargetPath, timestamp, files);
         }
         catch (Exception ex)
         {
@@ -314,7 +360,7 @@ internal sealed partial class WebhookReceivedEventHandler(
         }
     }
 
-    private static async Task CreateTimestampSvg(string absoluteTargetPath, DateTime timestamp)
+    private static async Task CreateTimestampSvg(string absoluteTargetPath, DateTime timestamp, ReceiptFiles files)
     {
         const string label = "Last updated";
         string value = timestamp.ToString("dd MMM yyyy, HH:mm 'UTC'", CultureInfo.InvariantCulture);
@@ -337,18 +383,19 @@ internal sealed partial class WebhookReceivedEventHandler(
             """;
 
         string svgPath = Path.Combine(absoluteTargetPath, "LAST_UPDATED_AT.svg");
+        files?.Forget(svgPath);
         await File.WriteAllTextAsync(svgPath, svg.Trim());
     }
 
-    private async Task WriteMetadataSidecarAsync(Stream stream, string absolutePath, CancellationToken ct)
+    private async Task WriteMetadataSidecarAsync(Stream stream, string absolutePath, ReceiptFiles files, CancellationToken ct)
     {
         switch (ArtifactFileInspector.Detect(absolutePath, stream))
         {
             case ArtifactMetadataKind.Msi:
-                await WriteMsiMetadataSidecarForFile(absolutePath, ct);
+                await WriteMsiMetadataSidecarForFile(absolutePath, files, ct);
                 break;
             case ArtifactMetadataKind.Pe:
-                await WritePeMetadataSidecarForFile(stream, absolutePath, ct);
+                await WritePeMetadataSidecarForFile(stream, absolutePath, files, ct);
                 break;
             default:
                 if (ArtifactFileInspector.HasMsiExtension(absolutePath))
@@ -362,18 +409,19 @@ internal sealed partial class WebhookReceivedEventHandler(
         }
     }
 
-    private async Task WriteMsiMetadataSidecarForFile(string absoluteMsiPath, CancellationToken ct)
+    private async Task WriteMsiMetadataSidecarForFile(string absoluteMsiPath, ReceiptFiles files, CancellationToken ct)
     {
         string metaDirectory = Path.GetDirectoryName(absoluteMsiPath)!;
         string metaFileName = Path.GetFileName(absoluteMsiPath);
         string metaAbsolutePath = Path.Combine(metaDirectory, $".{metaFileName}.json");
-        await WriteMsiMetadataAsync(absoluteMsiPath, metaAbsolutePath, absoluteMsiPath, ct);
+        await WriteMsiMetadataAsync(absoluteMsiPath, metaAbsolutePath, absoluteMsiPath, files, ct);
     }
 
     private async Task WriteMsiMetadataAsync(
         string packagePath,
         string metaAbsolutePath,
         string logSourcePath,
+        ReceiptFiles files,
         CancellationToken ct)
     {
         try
@@ -398,6 +446,7 @@ internal sealed partial class WebhookReceivedEventHandler(
                 Directory.CreateDirectory(metaDirectory);
             }
 
+            files?.Forget(metaAbsolutePath);
             await File.WriteAllTextAsync(metaAbsolutePath, JsonSerializer.Serialize(result.Metadata), ct);
             logger.LogInformation("Generated meta-data file {MetaFile}", metaAbsolutePath);
         }
@@ -411,18 +460,19 @@ internal sealed partial class WebhookReceivedEventHandler(
         }
     }
 
-    private async Task WritePeMetadataSidecarForFile(Stream file, string absolutePePath, CancellationToken ct = default)
+    private async Task WritePeMetadataSidecarForFile(Stream file, string absolutePePath, ReceiptFiles files, CancellationToken ct)
     {
         string metaDirectory = Path.GetDirectoryName(absolutePePath)!;
         string metaFileName = Path.GetFileName(absolutePePath);
         string metaAbsolutePath = Path.Combine(metaDirectory, $".{metaFileName}.json");
-        await TryWritePeMetadataJsonAsync(file, metaAbsolutePath, absolutePePath, ct);
+        await TryWritePeMetadataJsonAsync(file, metaAbsolutePath, absolutePePath, files, ct);
     }
 
     private async Task TryWritePeMetadataJsonAsync(
         Stream stream,
         string metaAbsolutePath,
         string logSourcePath,
+        ReceiptFiles files,
         CancellationToken ct = default)
     {
         try
@@ -455,6 +505,7 @@ internal sealed partial class WebhookReceivedEventHandler(
                 Directory.CreateDirectory(metaDirectory);
             }
 
+            files?.Forget(metaAbsolutePath);
             await File.WriteAllTextAsync(metaAbsolutePath, JsonSerializer.Serialize(meta), ct);
 
             logger.LogInformation("Generated meta-data file {MetaFile}", metaAbsolutePath);
@@ -470,10 +521,12 @@ internal sealed partial class WebhookReceivedEventHandler(
     ///     in-archive relative paths. Nested zips are written as files and not opened again. PE and MSI
     ///     sidecars are written next to extracted files (same as loose AppVeyor files).
     /// </summary>
-    private async Task ExtractGitHubZipToTarget(
+    private async Task<bool> ExtractGitHubZipToTarget(
         string zipAbsolutePath,
         string absoluteTargetPath,
         TargetSettings targetSettings,
+        ReceiptFiles files,
+        Stream stagedZip,
         CancellationToken ct)
     {
         int maxZipEntriesToScan = targetSettings.ZipMaxEntriesToScan > 0
@@ -483,9 +536,12 @@ internal sealed partial class WebhookReceivedEventHandler(
             ? targetSettings.ZipMaxEntryBytes
             : DefaultMaxZipEntryBytes;
 
-        using ZipArchive archive = ZipFile.OpenRead(zipAbsolutePath);
+        using ZipArchive archive = stagedZip is null
+            ? ZipFile.OpenRead(zipAbsolutePath)
+            : new ZipArchive(stagedZip, ZipArchiveMode.Read, leaveOpen: true);
         int examined = 0;
         int extracted = 0;
+        bool complete = true;
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
             ct.ThrowIfCancellationRequested();
@@ -493,12 +549,11 @@ internal sealed partial class WebhookReceivedEventHandler(
             if (examined++ >= maxZipEntriesToScan)
             {
                 logger.LogWarning("ZIP entry examination limit reached for {Zip}", zipAbsolutePath);
+                files?.RecordSkipped(archive.Entries.Skip(maxZipEntriesToScan).Count(IsZipFileEntry));
                 break;
             }
 
-            if (string.IsNullOrEmpty(entry.Name) ||
-                entry.FullName.EndsWith("/", StringComparison.Ordinal) ||
-                entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+            if (!IsZipFileEntry(entry))
             {
                 continue;
             }
@@ -509,6 +564,7 @@ internal sealed partial class WebhookReceivedEventHandler(
             if (HasInvalidParentPathSegment(relativePath) || !IsZipEntryPathSafeForProcessing(relativePath))
             {
                 logger.LogWarning("Skipping ZIP entry with unsafe path {Path}", relativePath);
+                files?.RecordSkipped();
                 continue;
             }
 
@@ -517,6 +573,7 @@ internal sealed partial class WebhookReceivedEventHandler(
                 logger.LogWarning(
                     "Skipping ZIP entry {Path} that escapes target directory {Target}",
                     relativePath, absoluteTargetPath);
+                files?.RecordSkipped();
                 continue;
             }
 
@@ -525,19 +582,42 @@ internal sealed partial class WebhookReceivedEventHandler(
                 logger.LogWarning(
                     "Skipping oversized ZIP entry {Path} ({Length} bytes)",
                     entry.FullName, entry.Length);
+                files?.RecordSkipped();
+                continue;
+            }
+
+            if (files is not null && string.Equals(destPath, zipAbsolutePath, PathComparison))
+            {
+                // This path belongs to the archive and is removed after extraction.
+                // Writing it could also truncate the archive while we are reading it.
+                files.RecordSkipped();
+                logger.LogWarning("Skipping ZIP entry that would overwrite its own container");
                 continue;
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
 
-            await using (Stream entryStream = entry.Open())
-            await using (FileStream dest = new(destPath, FileMode.Create, FileAccess.Write,
-                FileShare.None, bufferSize: 81920, useAsync: true))
+            if (files is null)
             {
-                long maxBytes = entry.Length > 0
-                    ? Math.Min(entry.Length, maxZipEntryBytes)
-                    : maxZipEntryBytes;
-                await CopyLimitedAsync(entryStream, dest, maxBytes, ct);
+                await using Stream entryStream = entry.Open();
+                await using FileStream dest = new(destPath, FileMode.Create, FileAccess.Write,
+                    FileShare.None, bufferSize: 81920, useAsync: true);
+                await CopyLimitedAsync(entryStream, dest, entry.Length > 0 ? entry.Length : maxZipEntryBytes, ct);
+            }
+            else
+            {
+                try
+                {
+                    await PublishEntryAsync(entry, destPath, targetSettings.RootDirectory, files, ct);
+                }
+                catch (InvalidDataException)
+                {
+                    // The artifact failure accounts for the first incomplete entry.
+                    if (!complete) files.RecordSkipped();
+                    complete = false;
+                    logger.LogError("Skipping invalid or incomplete ZIP entry {Entry}", entry.FullName);
+                    continue;
+                }
             }
 
             extracted++;
@@ -549,17 +629,51 @@ internal sealed partial class WebhookReceivedEventHandler(
             }
 
             await using FileStream readStream = File.OpenRead(destPath);
-            await WriteMetadataSidecarAsync(readStream, destPath, ct);
+            await WriteMetadataSidecarAsync(readStream, destPath, files, ct);
         }
 
         logger.LogInformation("Extracted {Count} entries from {Zip} into {Target}",
             extracted, zipAbsolutePath, absoluteTargetPath);
+        return complete;
     }
+
+    private static async Task PublishEntryAsync(ZipArchiveEntry entry, string destination, string root,
+        ReceiptFiles files, CancellationToken ct)
+    {
+        string temporary = AllocateStagingPath(destination, root);
+        try
+        {
+            using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (Stream input = entry.Open())
+            await using (FileStream output = new(temporary, FileMode.CreateNew, FileAccess.Write,
+                             FileShare.None, bufferSize: 81920, useAsync: true))
+            {
+                long written = await CopyLimitedAsync(input, output, entry.Length, ct, hash, entry.Crc32);
+                if (written != entry.Length || await input.ReadAsync(new byte[1], ct) != 0)
+                {
+                    throw new InvalidDataException("ZIP entry length mismatch.");
+                }
+            }
+
+            File.Move(temporary, destination, overwrite: true);
+            files.TrackPublished(root, destination, entry.Length, hash.GetHashAndReset());
+        }
+        finally
+        {
+            TryDeleteStagingFile(temporary, destination, root);
+        }
+    }
+
+    private static bool IsZipFileEntry(ZipArchiveEntry entry) =>
+        !string.IsNullOrEmpty(entry.Name) &&
+        !entry.FullName.EndsWith("/", StringComparison.Ordinal) &&
+        !entry.FullName.EndsWith("\\", StringComparison.Ordinal);
 
     private async Task ExtractZipArtifactMetadata(
         string zipAbsolutePath,
         string artifactFileName,
         TargetSettings targetSettings,
+        ReceiptFiles files,
         CancellationToken ct)
     {
         int maxZipEntriesToScan = targetSettings.ZipMaxEntriesToScan > 0
@@ -666,11 +780,11 @@ internal sealed partial class WebhookReceivedEventHandler(
                             continue;
                         }
 
-                        await WriteMsiMetadataAsync(tempFile, metaAbsolutePath, logLabel, ct);
+                        await WriteMsiMetadataAsync(tempFile, metaAbsolutePath, logLabel, files, ct);
                     }
                     else if (ArtifactFileInspector.IsPeFile(stored))
                     {
-                        await TryWritePeMetadataJsonAsync(stored, metaAbsolutePath, logLabel, ct);
+                        await TryWritePeMetadataJsonAsync(stored, metaAbsolutePath, logLabel, files, ct);
                     }
                 }
                 finally
@@ -811,12 +925,15 @@ internal sealed partial class WebhookReceivedEventHandler(
         return ArtifactFileInspector.ClassifyEntry(entry.Name, buffer.AsSpan(0, read));
     }
 
-    private static async Task CopyLimitedAsync(Stream source, Stream destination, long maxBytes, CancellationToken ct)
+    private static async Task<long> CopyLimitedAsync(
+        Stream source, Stream destination, long maxBytes, CancellationToken ct, IncrementalHash hash = null,
+        uint? expectedCrc = null)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
         try
         {
             long remaining = maxBytes;
+            uint crc = 0xFFFFFFFFu;
             while (remaining > 0)
             {
                 int toRead = (int)Math.Min(buffer.Length, remaining);
@@ -827,8 +944,20 @@ internal sealed partial class WebhookReceivedEventHandler(
                 }
 
                 await destination.WriteAsync(buffer.AsMemory(0, read), ct);
+                hash?.AppendData(buffer, 0, read);
+                if (expectedCrc.HasValue)
+                {
+                    crc = Crc32Update(crc, buffer.AsSpan(0, read));
+                }
                 remaining -= read;
             }
+
+            if (expectedCrc.HasValue && (crc ^ 0xFFFFFFFFu) != expectedCrc.Value)
+            {
+                throw new InvalidDataException("ZIP entry CRC mismatch.");
+            }
+
+            return maxBytes - remaining;
         }
         finally
         {
