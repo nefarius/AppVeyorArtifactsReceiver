@@ -19,6 +19,8 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <None Include="../../contracts/artifact-receipts/v1/*.json"
+          Link="contracts/artifact-receipts/v1/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

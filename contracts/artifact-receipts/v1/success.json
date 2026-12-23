@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "repository": "octo/example",
+  "runId": 1234567890,
+  "runNumber": 42,
+  "attempt": 1,
+  "job": "Package Windows",
+  "refName": "v1.2.3",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "deliveryId": "11111111-2222-4333-8444-555555555555",
+  "repositoryId": 987654321,
+  "releaseTag": "v1.2.3",
+  "workflow": "Release",
+  "jobLabel": "Windows packages",
+  "files": [
+    {
+      "path": "v1.2.3/Example Setup.msi",
+      "size": 7,
+      "sha256": "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c"
+    }
+  ],
+  "failedCount": 0
+}

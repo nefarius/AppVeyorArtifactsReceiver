@@ -1,0 +1,23 @@
+[
+  {
+    "file": "success.json",
+    "receiverId": "7e7e7e7e-1111-4222-8333-888888888888",
+    "timestamp": "1735689600",
+    "secret": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "signature": "sha256=1ba8f99a6c9249821a0aebed906c887b52930f8c32a78721c69bff69b8e4383f"
+  },
+  {
+    "file": "partial.json",
+    "receiverId": "7e7e7e7e-1111-4222-8333-888888888888",
+    "timestamp": "1735689601",
+    "secret": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "signature": "sha256=9f884dfbaac0e10f0301a2cb3c5d452a0266dfb41dfc76782741cdb48bf318f9"
+  },
+  {
+    "file": "failed.json",
+    "receiverId": "7e7e7e7e-1111-4222-8333-888888888888",
+    "timestamp": "1735689602",
+    "secret": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "signature": "sha256=1953b368a6701cb2dfeaf6c7763a5f4b34ab4c676f3bc513151d7b6e8921b445"
+  }
+]

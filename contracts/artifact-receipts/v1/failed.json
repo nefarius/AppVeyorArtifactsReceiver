@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "repository": "octo/example",
+  "runId": 1234567890,
+  "runNumber": 42,
+  "attempt": 1,
+  "job": "Package Windows",
+  "refName": "main",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "deliveryId": "33333333-4444-4555-8666-777777777777",
+  "files": [],
+  "failedCount": 2
+}
