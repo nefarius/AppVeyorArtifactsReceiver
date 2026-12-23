@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "repository": "octo/example",
+  "runId": 1234567890,
+  "runNumber": 42,
+  "attempt": 1,
+  "job": "Package Windows",
+  "refName": "main",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "deliveryId": "22222222-3333-4444-8555-666666666666",
+  "repositoryId": null,
+  "releaseTag": null,
+  "workflow": null,
+  "jobLabel": null,
+  "files": [
+    {
+      "path": "snapshots/example.zip",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "failedCount": 1
+}
