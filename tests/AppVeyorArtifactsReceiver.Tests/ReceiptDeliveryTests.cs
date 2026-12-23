@@ -262,6 +262,33 @@ public sealed class ReceiptDeliveryTests
         Assert.Equal("{}", await File.ReadAllTextAsync(Assert.Single(fixture.QueueFiles("*.failed"))));
     }
 
+    [Fact]
+    public async Task EntryCollidingWithItsContainerCountsAsSkippedAndKeepsLaterDownloads()
+    {
+        using Fixture fixture = new(archivePaths: ["package.zip", "later.txt"]);
+        await fixture.MirrorAsync();
+        fixture.Http.ReceiptStatus = HttpStatusCode.Created;
+        await fixture.CreateWorker().DrainAsync(CancellationToken.None);
+        using var document = JsonDocument.Parse(Assert.Single(fixture.Http.Posts).Body);
+        var root = document.RootElement;
+        Assert.Equal(2, root.GetProperty("failedCount").GetInt32()); // One collision and one missing download.
+        Assert.Equal(BuildPath + "/later.txt",
+            Assert.Single(root.GetProperty("files").EnumerateArray()).GetProperty("path").GetString());
+        Assert.False(File.Exists(fixture.PublicPath(BuildPath + "/package.zip")));
+    }
+
+    [Fact]
+    public async Task ExhaustedItemsDoNotBlockTheNextDueItem()
+    {
+        using Fixture fixture = new();
+        fixture.Settings.MaxAttempts = 1;
+        await fixture.MirrorAsync(includeGoodArchive: false);
+        await fixture.MirrorAsync(includeGoodArchive: false);
+        await fixture.CreateWorker().DrainAsync(CancellationToken.None);
+        Assert.Equal(2, fixture.Http.Posts.Count);
+        Assert.Equal(2, fixture.QueueFiles("*.failed").Count());
+    }
+
     private static void AssertSigned(Post post, DateTimeOffset expectedTime, string? signingSecret = null)
     {
         Assert.Equal(Endpoint, post.Endpoint);

@@ -53,7 +53,7 @@ internal sealed class ReceiptWorker(ReceiptQueue queue, ReceiptSender sender, Ti
         byte[]? body = await ReceiptQueue.ReadAsync(item, ct);
         if (body is null)
         {
-            ReceiptQueue.Park(item);
+            queue.Park(item);
             logger.LogError("Parked corrupt artifact receipt {ReceiptId}", item.Id);
             return true;
         }
@@ -71,7 +71,7 @@ internal sealed class ReceiptWorker(ReceiptQueue queue, ReceiptSender sender, Ti
 
         if (response.Status is 200 or 201)
         {
-            ReceiptQueue.Acknowledge(item);
+            queue.Acknowledge(item);
             logger.LogInformation("Artifact receipt {ReceiptId} acknowledged with HTTP {Status}", item.Id, response.Status);
             return true;
         }
@@ -80,10 +80,10 @@ internal sealed class ReceiptWorker(ReceiptQueue queue, ReceiptSender sender, Ti
         bool temporary = response.Status is 0 or 408 or 429 or >= 500 and <= 599;
         if (!temporary || attempt >= route.Settings.MaxAttempts)
         {
-            ReceiptQueue.Park(item);
+            queue.Park(item);
             logger.LogError("Parked artifact receipt {ReceiptId} after {Attempts} attempts, status {Status} " +
                             "(0 means transport failure). Inspect the failed queue file", item.Id, attempt, response.Status);
-            return !temporary;
+            return true;
         }
 
         double seconds = Math.Min(route.Settings.MaxRetrySeconds,
@@ -95,7 +95,7 @@ internal sealed class ReceiptWorker(ReceiptQueue queue, ReceiptSender sender, Ti
         }
 
         DateTimeOffset next = clock.GetUtcNow().Add(delay);
-        ReceiptQueue.Retry(route, item, next, response.Status == 429 || response.RetryAfter.HasValue);
+        queue.Retry(route, item, next, response.Status == 429 || response.RetryAfter.HasValue);
         logger.LogWarning("Artifact receipt {ReceiptId} attempt {Attempt} failed, status {Status} " +
                           "(0 means transport failure). Next attempt at {RetryAt}", item.Id, attempt, response.Status, next);
         return false;

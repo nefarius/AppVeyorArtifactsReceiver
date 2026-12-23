@@ -6,7 +6,7 @@ namespace AppVeyorArtifactsReceiver.Receipts;
 
 internal sealed class ReceiptRecorder(ReceiptQueue queue, ILogger<ReceiptRecorder> logger)
 {
-    internal ReceiptFiles? Start(TargetSettings target, WebhookRequest request)
+    internal ReceiptRoute? SelectRoute(TargetSettings target, WebhookRequest request)
     {
         if (string.IsNullOrEmpty(request.GitHubToken) || target.Receipts is not { Enabled: true } settings)
         {
@@ -16,10 +16,12 @@ internal sealed class ReceiptRecorder(ReceiptQueue queue, ILogger<ReceiptRecorde
         try
         {
             string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target.RootDirectory));
-            if (queue.Routes.Any(r => r.Webhook == request.Id && r.Settings.Endpoint == settings.Endpoint &&
-                                      r.Root == root && r.Settings.SigningSecret == settings.SigningSecret))
+            ReceiptRoute? route = queue.Routes.FirstOrDefault(r => r.Webhook == request.Id &&
+                r.Settings.Endpoint == settings.Endpoint && r.Root == root &&
+                r.Settings.SigningSecret == settings.SigningSecret);
+            if (route is not null)
             {
-                return new ReceiptFiles();
+                return route;
             }
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException)
@@ -31,15 +33,14 @@ internal sealed class ReceiptRecorder(ReceiptQueue queue, ILogger<ReceiptRecorde
         return null;
     }
 
-    internal async Task RecordAsync(TargetSettings target, WebhookRequest request, JobProcessingResult result,
+    internal async Task RecordAsync(ReceiptRoute route, WebhookRequest request, JobProcessingResult result,
         ReceiptFiles outputs)
     {
         try
         {
-            ReceiptRoute route = queue.Routes.Single(r => r.Webhook == request.Id);
             // The caller can disconnect after publication. Finish the local hand-off
             // independently, without waiting on the remote receiver.
-            ReceiptFile[] files = await outputs.ReadAsync(target.RootDirectory, CancellationToken.None);
+            ReceiptFile[] files = await outputs.ReadAsync(route.Root, CancellationToken.None);
             int failures = result.ArtifactsFailed + outputs.FailedCount;
             if (files.Length == 0)
             {

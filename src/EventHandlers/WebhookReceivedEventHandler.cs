@@ -53,7 +53,8 @@ internal sealed partial class WebhookReceivedEventHandler(
         logger.LogDebug("Processing webhook {WebhookId} for build {BuildId}", req.Id, req.BuildId);
 
         JobProcessingResult result = new();
-        ReceiptFiles files = receiptRecorder?.Start(hookCfg, req);
+        ReceiptRoute route = receiptRecorder?.SelectRoute(hookCfg, req);
+        ReceiptFiles files = route is null ? null : new ReceiptFiles();
 
         try
         {
@@ -303,7 +304,7 @@ internal sealed partial class WebhookReceivedEventHandler(
             _ = NotifyDiscordAsync(notifyCts, hookCfg.DiscordWebhookUrls, hookCfg.PublicArtifactsBaseUrl, req, result);
             if (files is not null)
             {
-                await receiptRecorder.RecordAsync(hookCfg, req, result, files);
+                await receiptRecorder.RecordAsync(route, req, result, files);
             }
         }
     }
@@ -578,9 +579,18 @@ internal sealed partial class WebhookReceivedEventHandler(
                 continue;
             }
 
+            if (files is not null && string.Equals(destPath, zipAbsolutePath, PathComparison))
+            {
+                // This path belongs to the archive and is removed after extraction.
+                // Writing it could also truncate the archive while we are reading it.
+                files.RecordSkipped();
+                logger.LogWarning("Skipping ZIP entry that would overwrite its own container");
+                continue;
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
 
-            using IncrementalHash entryHash = files is null || string.Equals(destPath, zipAbsolutePath, PathComparison)
+            using IncrementalHash entryHash = files is null
                 ? null
                 : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long bytesWritten;

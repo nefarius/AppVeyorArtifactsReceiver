@@ -31,8 +31,16 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
 
     private static IEnumerable<ReceiptRoute> ConfigureRoutes(ServiceConfig config, ILogger logger)
     {
+        HashSet<Guid> seen = [];
         foreach ((string key, TargetSettings target) in config.Webhooks)
         {
+            // Match the mirror's first webhook even when two keys use different GUID formats.
+            if (Guid.TryParse(key, out Guid webhook) && !seen.Add(webhook))
+            {
+                logger.LogWarning("Ignoring duplicate webhook ID in receipt configuration");
+                continue;
+            }
+
             if (target.Receipts is not { Enabled: true } settings)
             {
                 continue;
@@ -136,16 +144,17 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
             }
 
             File.Move(temporary, destination);
-            FlushDirectory(route.DirectoryPath);
         }
         catch
         {
             File.Delete(temporary);
             throw;
         }
+
+        FlushDirectory(route.DirectoryPath);
     }
 
-    private static void EnsureDirectory(string path)
+    private void EnsureDirectory(string path)
     {
         if (Directory.Exists(path))
         {
@@ -166,10 +175,28 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
         FlushDirectory(parent);
     }
 
+    internal Action<string> SyncDirectory { get; init; } = SyncLinuxDirectory;
+
+    private void FlushDirectory(string directory)
+    {
+        try
+        {
+            SyncDirectory(directory);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
+                                   or DllNotFoundException or EntryPointNotFoundException)
+        {
+            // The namespace change already succeeded. Do not lose later batches
+            // or attempt to undo a rename that a worker may already have seen.
+            logger.LogWarning("Receipt queue change applied but directory flush failed ({ErrorType}). " +
+                              "Power-loss durability is uncertain", ex.GetType().Name);
+        }
+    }
+
     // On Linux the file flush covers the body, while the directory flush covers
     // its new name. File.OpenHandle rejects directories, so open just that handle
     // via libc and use the BCL for flushing and closing it.
-    private static void FlushDirectory(string directory)
+    private static void SyncLinuxDirectory(string directory)
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -253,20 +280,20 @@ internal sealed class ReceiptQueue(IOptions<ServiceConfig> options, TimeProvider
         return Convert.ToHexStringLower(SHA256.HashData(body)) == pending.Checksum ? body : null;
     }
 
-    internal static void Retry(ReceiptRoute route, PendingReceipt pending, DateTimeOffset next, bool throttle)
+    internal void Retry(ReceiptRoute route, PendingReceipt pending, DateTimeOffset next, bool throttle)
     {
         string path = Name(route.DirectoryPath, next, pending.Attempts + 1, pending.Id, pending.Checksum);
         File.Move(pending.Path, throttle ? Path.ChangeExtension(path, ".wait.json") : path);
         FlushDirectory(route.DirectoryPath);
     }
 
-    internal static void Park(PendingReceipt pending)
+    internal void Park(PendingReceipt pending)
     {
         File.Move(pending.Path, pending.Path + ".failed");
         FlushDirectory(Path.GetDirectoryName(pending.Path)!);
     }
 
-    internal static void Acknowledge(PendingReceipt pending)
+    internal void Acknowledge(PendingReceipt pending)
     {
         File.Delete(pending.Path);
         FlushDirectory(Path.GetDirectoryName(pending.Path)!);

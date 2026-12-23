@@ -99,7 +99,7 @@ public sealed class ReceiptQueueTests : IDisposable
         ReceiptRoute route = Assert.Single(queue.Routes);
         await queue.SaveAsync(route, Guid.NewGuid(), "{}"u8.ToArray());
         var first = Assert.Single(queue.Due(route));
-        ReceiptQueue.Retry(route, first, DateTimeOffset.UtcNow.AddMinutes(2), throttle: true);
+        queue.Retry(route, first, DateTimeOffset.UtcNow.AddMinutes(2), throttle: true);
         await queue.SaveAsync(route, Guid.NewGuid(), "{}"u8.ToArray());
         _target.RootDirectory += Path.DirectorySeparatorChar;
         ReceiptQueue restarted = Open();
@@ -109,6 +109,35 @@ public sealed class ReceiptQueueTests : IDisposable
         Assert.Equal(2, Directory.GetFiles(same.DirectoryPath).Length);
         _target.RootDirectory = Path.Combine(_root.FullName, "new-public");
         Assert.NotEqual(route.DirectoryPath, Assert.Single(Open().Routes).DirectoryPath);
+    }
+
+    [Fact]
+    public void EquivalentWebhookKeysUseTheFirstConfiguredTargetOnce()
+    {
+        Guid webhook = Guid.Parse(Assert.Single(_config.Webhooks).Key);
+        _config.Webhooks.Add(webhook.ToString("B"), _target);
+        var route = Assert.Single(Open().Routes);
+        Assert.Equal(webhook, route.Webhook);
+    }
+
+    [Fact]
+    public async Task DirectoryFlushFailureAfterPublicationLeavesEveryBatchAvailable()
+    {
+        int failures = 0;
+        ReceiptQueue queue = new(Options.Create(_config), TimeProvider.System, NullLogger<ReceiptQueue>.Instance)
+        {
+            SyncDirectory = _ =>
+            {
+                failures++;
+                throw new IOException("Synthetic directory flush failure");
+            }
+        };
+        var route = Assert.Single(queue.Routes);
+        await queue.SaveAsync(route, Guid.NewGuid(), "{}"u8.ToArray());
+        await queue.SaveAsync(route, Guid.NewGuid(), "{}"u8.ToArray());
+        Assert.True(failures >= 2);
+        Assert.Equal(2, Open().Due(route).Count());
+        Assert.Empty(Directory.GetFiles(route.DirectoryPath, "*.tmp"));
     }
 
     public void Dispose() => _root.Delete(recursive: true);
