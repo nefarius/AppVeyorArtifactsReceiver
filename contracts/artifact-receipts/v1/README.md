@@ -28,7 +28,7 @@ Property names are case-sensitive and use the exact camelCase spelling below. Du
 
 `repositoryId` (positive signed 64-bit integer), `releaseTag` (tag name), `workflow` and `jobLabel` (plain labels of 1–255 characters without URLs) may be omitted or set to `null`.
 
-Paths must be unique within the receipt, with case-sensitive comparison. Each file object requires `path`, `size`, and `sha256`. The size is a nonnegative signed 64-bit integer in bytes and the digest is 64 lowercase hexadecimal digits. A path is a URL-safe, unescaped slash-delimited string of at most 512 characters, relative to a trusted root. Spaces inside segments are allowed. Rooted paths, backslashes, colons, `%`, `?`, `#`, control characters, empty segments, `.` and `..` segments, and segments with leading or trailing whitespace are rejected.
+Paths must be unique within the receipt, with case-sensitive comparison. Each file object requires `path`, `size`, and `sha256`. The size is a nonnegative signed 64-bit integer in bytes and the digest is 64 lowercase hexadecimal digits. Send a raw slash-delimited file path of at most 512 characters relative to the trusted root. Keep internal spaces literal, as in `v1.2.3/Example Setup.msi`. Only the consumer constructing a download URL percent-encodes each segment, producing `v1.2.3/Example%20Setup.msi`. Rooted paths, backslashes, colons, `%`, `?`, `#`, control characters, empty segments, `.` and `..` segments, and segments with leading or trailing whitespace are rejected.
 
 ## Responses
 
