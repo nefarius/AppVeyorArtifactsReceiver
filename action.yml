@@ -95,23 +95,51 @@ runs:
           const { owner, repo } = context.repo;
           const runId = context.runId;
 
-          const artifacts = await github.paginate(
-            github.rest.actions.listWorkflowRunArtifacts,
-            {
-              owner,
-              repo,
-              run_id: runId,
-              per_page: 100
-            },
-            (response) => Array.isArray(response.data)
-              ? response.data
-              : (response.data?.artifacts ?? [])
-          );
+          function isNetworkError(error) {
+            const code = error.cause?.code || error.code;
+            return error.name === 'FetchError' ||
+              /^(?:EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET))$/.test(code);
+          }
 
-          const available = artifacts.filter((artifact) => !artifact.expired);
-          const selected = artifactNameFilter
-            ? available.filter((artifact) => artifact.name === artifactNameFilter)
-            : available;
+          async function retry(delays, operation) {
+            for (let attempt = 0; ; attempt++) {
+              const { value, reason } = await operation(attempt === delays.length);
+              if (!reason || attempt === delays.length) return value;
+              const delay = delays[attempt];
+              core.info(`${reason} Retrying in ${delay}s (attempt ${attempt + 2}/${delays.length + 1}).`);
+              await new Promise((resolve) => setTimeout(resolve, delay * 1000));
+            }
+          }
+
+          // A finalized upload may take time to appear in the run's REST listing.
+          const selected = await retry([2, 4, 8, 15, 30], async (lastAttempt) => {
+            let artifacts;
+            try {
+              artifacts = await github.paginate(
+                github.rest.actions.listWorkflowRunArtifacts,
+                { owner, repo, run_id: runId, per_page: 100 },
+                (response) => Array.isArray(response.data)
+                  ? response.data
+                  : (response.data?.artifacts ?? [])
+              );
+            } catch (error) {
+              const { status } = error;
+              const transient = status === 429 || (status >= 500 && status < 600) ||
+                (!(status >= 400) && isNetworkError(error));
+              if (!transient || lastAttempt) throw error;
+              return { reason: `GitHub artifact lookup failed (${status || 'network error'}).` };
+            }
+
+            const matches = artifacts.filter((artifact) =>
+              !artifact.expired && (!artifactNameFilter || artifact.name === artifactNameFilter)
+            );
+            const reason = !matches.length
+              ? `No matching non-expired artifacts visible in run ${runId}.`
+              : matches.some((artifact) => !artifact.archive_download_url)
+                ? `A matching artifact in run ${runId} has no download URL yet.`
+                : null;
+            return { value: matches, reason };
+          });
 
           if (selected.length === 0) {
             if (artifactNameFilter) {
@@ -175,23 +203,35 @@ runs:
             `Sending ${payload.artifacts.length} artifact(s) from run ${runId}: ${selected.map((artifact) => artifact.name).join(', ')}`
           );
 
-          let response;
-          try {
-            response = await fetch(webhookUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-GitHub-Token': token
-              },
-              body: JSON.stringify(payload)
-            });
-          } catch (error) {
-            const detail = error.cause?.code || error.name || 'network error';
+          // Retry transient delivery failures only. A lost response can mean the
+          // receiver already processed the request, so delivery is not exactly-once.
+          const { response, body, error } = await retry([5, 15], async () => {
+            try {
+              const response = await fetch(webhookUrl, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-GitHub-Token': token
+                },
+                body: JSON.stringify(payload)
+              });
+              const body = (await response.text()).trim();
+              const reason = [408, 429, 502, 503, 504].includes(response.status)
+                ? `Artifacts receiver returned HTTP ${response.status}.`
+                : null;
+              return { value: { response, body }, reason };
+            } catch (error) {
+              const reason = isNetworkError(error) ? 'Artifacts receiver request failed (network error).' : null;
+              return { value: { error }, reason };
+            }
+          });
+
+          if (error) {
+            const detail = error.cause?.code || error.code || error.name || 'network error';
             core.setFailed(`Failed to reach the artifacts receiver (${detail}).`);
             return;
           }
 
-          const body = (await response.text()).trim();
           if (!response.ok) {
             const snippet = body ? body.slice(0, 200) : 'empty body';
             core.setFailed(
